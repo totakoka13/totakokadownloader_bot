@@ -1,0 +1,43 @@
+import os
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
+import yt_dlp
+
+TOKEN = os.getenv("TOKEN")
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Send me a YouTube link 🎥\nSend /mp3 + link for audio only")
+
+async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    is_mp3 = text.startswith("/mp3")
+    url = text.replace("/mp3", "").strip()
+    if "youtube.com" not in url and "youtu.be" not in url:
+        await update.message.reply_text("Send a valid YouTube link please")
+        return
+    await update.message.reply_text("Downloading... wait ⏳")
+    ydl_opts = {
+        'outtmpl': 'downloads/%(title)s.%(ext)s',
+        'format': 'bestaudio/best' if is_mp3 else 'best[ext=mp4]',
+        'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3'}] if is_mp3 else [],
+    }
+    try:
+        os.makedirs("downloads", exist_ok=True)
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            filename = ydl.prepare_filename(info)
+            if is_mp3:
+                filename = filename.rsplit(".", 1)[0] + ".mp3"
+        if is_mp3:
+            await update.message.reply_audio(audio=open(filename, 'rb'))
+        else:
+            await update.message.reply_video(video=open(filename, 'rb'))
+        os.remove(filename)
+    except Exception as e:
+        await update.message.reply_text(f"Error: {e}")
+
+app = ApplicationBuilder().token(TOKEN).build()
+app.add_handler(CommandHandler("start", start))
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
+app.add_handler(CommandHandler("mp3", download))
+app.run_polling()
