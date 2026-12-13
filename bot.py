@@ -1,14 +1,13 @@
 import os
 import threading
+import requests
 from flask import Flask
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
-import yt_dlp
 
 TOKEN = os.getenv("TOKEN")
 PORT = int(os.environ.get("PORT", 10000))
 
-# Fake web server so Render doesn't kill us
 app_web = Flask(__name__)
 
 @app_web.route('/')
@@ -32,25 +31,35 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("Downloading... wait ⏳")
 
-    ydl_opts = {
-        'outtmpl': 'downloads/%(title)s.%(ext)s',
-        'format': 'bestaudio/best' if is_mp3 else '18/best[ext=mp4]/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web']}},
-        'http_headers': {'User-Agent': 'Mozilla/5.0 (Linux; Android 10; SM-G975F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'},
-        'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3'}] if is_mp3 else [],
-    }
-
     try:
-        os.makedirs("downloads", exist_ok=True)
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-            if is_mp3:
-                filename = filename.rsplit(".", 1)[0] + ".mp3"
+        # 1. Ask Cobalt to give us a download link
+        payload = {
+            "url": url,
+            "vCodec": "h264",
+            "vQuality": "720",
+            "aFormat": "mp3" if is_mp3 else "best",
+            "isAudioOnly": is_mp3,
+            "filenameStyle": "basic"
+        }
+        r = requests.post("https://co.wuk.sh/api/json", json=payload, headers={"Accept": "application/json"}, timeout=60)
+        data = r.json()
 
+        if data.get("status") not in ["stream", "redirect"]:
+            await update.message.reply_text(f"Could not download this video. Try another link.\nCobalt says: {data.get('text', '')}")
+            return
+
+        file_url = data["url"]
+        filename = "downloads/file.mp3" if is_mp3 else "downloads/file.mp4"
+        os.makedirs("downloads", exist_ok=True)
+
+        # 2. Download the file
+        with requests.get(file_url, stream=True, timeout=120) as dl:
+            dl.raise_for_status()
+            with open(filename, 'wb') as f:
+                for chunk in dl.iter_content(chunk_size=8192):
+                    f.write(chunk)
+
+        # 3. Send to user
         if is_mp3:
             await update.message.reply_audio(audio=open(filename, 'rb'))
         else:
