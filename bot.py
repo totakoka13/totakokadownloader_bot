@@ -10,7 +10,6 @@ import yt_dlp
 
 TOKEN = os.getenv("TOKEN")
 PORT = int(os.environ.get("PORT", 10000))
-
 app_web = Flask(__name__)
 
 @app_web.route('/')
@@ -24,37 +23,51 @@ def get_video_id(url):
     m = re.search(r'(?:v=|youtu\.be/|shorts/|live/)([A-Za-z0-9_-]{11})', url)
     return m.group(1) if m else None
 
+def is_valid_cookies():
+    # If cookies.txt is not Netscape format, ignore it - don't crash
+    if not os.path.exists("cookies.txt"):
+        return False
+    try:
+        with open("cookies.txt", "r", errors="ignore") as f:
+            first = f.read(500)
+            return "# Netscape HTTP Cookie File" in first or ".youtube.com" in first
+    except:
+        return False
+
 def download_via_cobalt(url, is_mp3):
-    # New working Cobalt instances - tries each one until one works
     instances = [
         "https://cobalt.cloudwaddie.com",
         "https://co.wuk.sh",
     ]
-    last_error = ""
+    errors = []
     for base in instances:
-        try:
-            payload = {
-                "url": url,
-                "vCodec": "h264",
-                "vQuality": "720",
-                "aFormat": "mp3" if is_mp3 else "best",
-                "isAudioOnly": is_mp3,
-                "filenameStyle": "basic"
-            }
-            r = requests.post(
-                f"{base}/api/json",
-                json=payload,
-                headers={"Accept": "application/json", "Content-Type": "application/json"},
-                timeout=60
-            )
-            data = r.json()
-            if data.get("status") in ["stream", "redirect", "tunnel"]:
-                return data["url"]
-            last_error = f"{base}: {data.get('text', data)}"
-        except Exception as e:
-            last_error = f"{base}: {e}"
-            continue
-    raise Exception(last_error)
+        for path in ["/api/json", "/"]:
+            try:
+                payload = {
+                    "url": url,
+                    "vCodec": "h264",
+                    "vQuality": "720",
+                    "aFormat": "mp3" if is_mp3 else "best",
+                    "isAudioOnly": is_mp3,
+                    "filenameStyle": "basic"
+                }
+                r = requests.post(
+                    f"{base}{path}",
+                    json=payload,
+                    headers={"Accept": "application/json", "Content-Type": "application/json"},
+                    timeout=30
+                )
+                # If it returns HTML, it's not Cobalt - skip it
+                if "text/html" in r.headers.get("Content-Type", ""):
+                    errors.append(f"{base}{path}: returned HTML")
+                    continue
+                data = r.json()
+                if data.get("status") in ["stream", "redirect", "tunnel"]:
+                    return data["url"]
+                errors.append(f"{base}{path}: {data.get('text', data)}")
+            except Exception as e:
+                errors.append(f"{base}{path}: {str(e)[:100]}")
+    raise Exception(" | ".join(errors))
 
 def download_via_piped(url, is_mp3):
     vid = get_video_id(url)
@@ -62,25 +75,28 @@ def download_via_piped(url, is_mp3):
         raise Exception("No video ID")
     instances = [
         "https://pipedapi.kavin.rocks",
-        "https://pipedapi.adminforge.de",
+        "https://pipedapi.syncpundit.io",
+        "https://pipedapi.leptons.xyz",
     ]
-    last_error = ""
+    errors = []
     for base in instances:
         try:
             r = requests.get(f"{base}/streams/{vid}", timeout=30)
+            if "text/html" in r.headers.get("Content-Type", ""):
+                errors.append(f"{base}: HTML")
+                continue
             data = r.json()
             if is_mp3:
                 streams = sorted(data.get("audioStreams", []), key=lambda x: x.get("bitrate", 0), reverse=True)
             else:
-                streams = [s for s in data.get("videoStreams", []) if s.get("mimeType", "").startswith("video/mp4")]
+                streams = [s for s in data.get("videoStreams", []) if "mp4" in s.get("mimeType", "")]
                 streams = sorted(streams, key=lambda x: x.get("bitrate", 0), reverse=True)
             if streams:
                 return streams[0]["url"]
-            last_error = f"{base}: no streams"
+            errors.append(f"{base}: no streams")
         except Exception as e:
-            last_error = f"{base}: {e}"
-            continue
-    raise Exception(last_error)
+            errors.append(f"{base}: {str(e)[:100]}")
+    raise Exception(" | ".join(errors))
 
 def download_via_ytdlp(url, is_mp3):
     ydl_opts = {
@@ -93,8 +109,7 @@ def download_via_ytdlp(url, is_mp3):
         'extractor_args': {'youtube': {'player_client': ['web']}},
         'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3'}] if is_mp3 else [],
     }
-    # Use cookies if file exists - this is what fixes Render IP block
-    if os.path.exists("cookies.txt"):
+    if is_valid_cookies():
         ydl_opts['cookiefile'] = "cookies.txt"
     os.makedirs("downloads", exist_ok=True)
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -105,22 +120,18 @@ def download_via_ytdlp(url, is_mp3):
     return filename
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Send me a YouTube link 🎥\nSend /mp3 + link for audio only\nExample: /mp3 https://youtu.be/dQw4w9WgXcQ")
+    await update.message.reply_text("Send me a YouTube link 🎥\nSend /mp3 + link for audio only")
 
 async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     is_mp3 = text.startswith("/mp3")
     url = text.replace("/mp3", "").strip()
-
     if "youtube.com" not in url and "youtu.be" not in url:
         await update.message.reply_text("Send a valid YouTube link please")
         return
-
     await update.message.reply_text("Downloading... wait ⏳")
     os.makedirs("downloads", exist_ok=True)
     errors = []
-
-    # METHOD 1: Cobalt
     try:
         file_url = download_via_cobalt(url, is_mp3)
         filename = "downloads/file.mp3" if is_mp3 else "downloads/file.mp4"
@@ -131,7 +142,6 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f.write(chunk)
     except Exception as e:
         errors.append(f"Cobalt: {e}")
-        # METHOD 2: Piped
         try:
             file_url = download_via_piped(url, is_mp3)
             filename = "downloads/file.mp3" if is_mp3 else "downloads/file.mp4"
@@ -142,14 +152,12 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f.write(chunk)
         except Exception as e2:
             errors.append(f"Piped: {e2}")
-            # METHOD 3: yt-dlp
             try:
                 filename = download_via_ytdlp(url, is_mp3)
             except Exception as e3:
                 errors.append(f"yt-dlp: {e3}")
-                await update.message.reply_text("All 3 methods failed ❌\n\n" + "\n".join(errors) + "\n\nTry a different video or re-upload a fresh cookies.txt")
+                await update.message.reply_text("All 3 failed ❌\n\n" + "\n".join(errors))
                 return
-
     try:
         if is_mp3:
             await update.message.reply_audio(audio=open(filename, 'rb'))
@@ -157,7 +165,7 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_video(video=open(filename, 'rb'))
         os.remove(filename)
     except Exception as e:
-        await update.message.reply_text(f"Error sending file: {e} - file may be too big for Telegram (50MB limit)")
+        await update.message.reply_text(f"Error sending: {e} - file may be >50MB")
 
 if __name__ == "__main__":
     loop = asyncio.new_event_loop()
