@@ -1,9 +1,21 @@
 import os
+import threading
+from flask import Flask
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 import yt_dlp
 
 TOKEN = os.getenv("TOKEN")
+PORT = int(os.environ.get("PORT", 10000))
+
+# Fake web server so Render doesn't kill us
+app_web = Flask(__name__)
+@app_web.route('/')
+def home():
+    return "Bot is running!"
+
+def run_web():
+    app_web.run(host='0.0.0.0', port=PORT)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Send me a YouTube link 🎥\nSend /mp3 + link for audio only")
@@ -36,8 +48,10 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text(f"Error: {e}")
 
-app = ApplicationBuilder().token(TOKEN).build()
-app.add_handler(CommandHandler("start", start))
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
-app.add_handler(CommandHandler("mp3", download))
-app.run_polling()
+if __name__ == "__main__":
+    threading.Thread(target=run_web, daemon=True).start()
+    app = ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
+    app.add_handler(CommandHandler("mp3", download))
+    app.run_polling()
