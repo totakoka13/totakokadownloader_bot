@@ -3,7 +3,7 @@
 Adult: EuroSCORE II, EuroSCORE I (additive + logistic), ACEF,
 Cleveland Clinic severity score (Higgins 1992), Cleveland Clinic
 AKI score (Thakar), Essential Frailty Toolset,
-MELD / Child-Pugh (only if cirrhosis), STS pointer.
+MELD / Child-Pugh (only if cirrhosis), STS entry sheet.
 Congenital: RACHS-1 category -> approximate mortality.
 Decision support only. Verify against official calculators.
 """
@@ -340,13 +340,73 @@ def adult_report(a):
         f"5) Cleveland Clinic AKI score: {aki_txt}\n\n"
         f"6) Essential Frailty Toolset: {ft}/5 -> {frail}\n\n"
         f"7) Liver: {liver_txt}\n\n"
-        "8) STS PROM: cannot be reproduced offline (proprietary "
-        "models). Enter the same variables at https://acsdb.sts.org/\n\n"
+        "8) STS PROM: STS no longer shares its model coefficients, "
+        "so it cannot be calculated here. Use the entry sheet "
+        "below with the official calculator.\n\n"
         f"Calculated CrCl (Cockcroft-Gault): {crcl:.0f} mL/min\n\n"
         "Scores do not replace Heart Team judgment (hostile chest, "
         "porcelain aorta, prior radiation are under-captured). "
         "Verify against the official calculators before using "
         "clinically."
+    )
+
+
+def sts_sheet(a):
+    """Entry sheet for the official STS calculator (no coefficients)."""
+    proc = {
+        0: "CABG only",
+        1: "Valve only (pick AVR / MVR / MV repair)",
+        2: "Valve + CABG (pick AVR / MVR / MV repair + CABG)",
+        3: "Other (not a standard STS PROM procedure)",
+    }[a["optype"]]
+    if a["iddm"]:
+        dm = "Insulin"
+    elif a["dm_med"]:
+        dm = "Non-insulin (oral/other)"
+    else:
+        dm = "None"
+    status = ["Elective", "Urgent", "Emergent",
+              "Emergent salvage"][a["urgency"]]
+    nyha = {1: "I", 2: "II", 3: "III", 4: "IV"}[a["nyha"]]
+
+    def yn(k):
+        return "Yes" if a[k] else "No"
+
+    sex = "Female" if a["female"] else "Male"
+    rows = [
+        f"Procedure: {proc}",
+        f"Status: {status}",
+        f"Age: {a['age']:.0f}   Sex: {sex}",
+        f"Weight: {a['weight']:.0f} kg",
+        f"Creatinine: {a['cr']} mg/dL   Dialysis: {yn('dialysis')}",
+        f"LVEF: {a['ef']:.0f}%   Hematocrit: {a['hct']}%",
+        f"Diabetes: {dm}",
+        f"Cerebrovascular disease: {yn('cva')}",
+        f"Peripheral arterial disease: {yn('arteriopathy')} "
+        "(from extracardiac arteriopathy answer)",
+        f"Chronic lung disease: {yn('lung')} "
+        "(choose mild / moderate / severe)",
+        f"Liver disease: {yn('cirr')}",
+        f"Previous cardiac operation: {yn('redo')}",
+        f"MI within 90 days: {yn('mi')} (enter exact timing)",
+        f"Heart failure: {yn('chf')}   NYHA: {nyha}",
+        f"IABP: {yn('iabp')}   Endocarditis: {yn('endo')}",
+        f"Critical state (check shock / inotropes / ventilation): "
+        f"{yn('critical')}",
+        f"Mitral insufficiency: {yn('mr_op')}   "
+        f"Aortic stenosis: {yn('as_op')} (enter severity)",
+    ]
+    return (
+        "STS PROM ENTRY SHEET\n"
+        "Enter these in the official STS Operative Risk Calculator "
+        "(https://acsdb.sts.org/).\n\n"
+        + "\n".join(rows)
+        + "\n\nNot asked by this bot: race, height, WBC, platelets, "
+        "hypertension, smoking, number of diseased vessels, left main, "
+        "proximal LAD, arrhythmia, other valve lesion grades, home "
+        "oxygen, immunosuppression, steroids, ADP-inhibitor timing, "
+        "cancer within 5 years, mediastinal radiation. "
+        "The calculator imputes blank fields."
     )
 
 
@@ -398,6 +458,8 @@ async def ask(update, context):
         else:
             text = cong_report(a)
         await msg.reply_text(text)
+        if ud["flow"] == "adult":
+            await msg.reply_text(sts_sheet(a))
         return ConversationHandler.END
     q = flow[i]
     header = f"(Q{len(a) + 1}) "
@@ -466,7 +528,7 @@ async def start(update, context):
     await update.message.reply_text(
         "Cardiac surgery risk bot.\n\n"
         "/adult - EuroSCORE II and I, ACEF, Cleveland Clinic "
-        "scores, frailty, liver scores, STS pointer\n"
+        "scores, frailty, liver scores, STS entry sheet\n"
         "/congenital - RACHS-1\n"
         "/cancel - stop\n\n"
         "Decision support only."
