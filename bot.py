@@ -1,126 +1,237 @@
-import os, re, asyncio, threading, requests
-from flask import Flask
-from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
-import yt_dlp
+“””
+Cardiac Surgery Risk Bot (Telegram)
+Adult: EuroSCORE II, ACEF, Essential Frailty Toolset, STS pointer
+Congenital: RACHS-1 category -> approximate mortality
 
-TOKEN = os.getenv("TOKEN")
-PORT = int(os.environ.get("PORT", 10000))
-app_web = Flask(__name__)
+Educational/decision-support only. Verify against the official calculators.
+“””
+import math
+import os
+import logging
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+Application, CommandHandler, ConversationHandler, MessageHandler,
+CallbackQueryHandler, ContextTypes, filters,
+)
 
-@app_web.route('/')
-def home(): return "Bot is running!"
-def run_web(): app_web.run(host='0.0.0.0', port=PORT)
+logging.basicConfig(level=logging.INFO)
+TOKEN = os.environ[“BOT_TOKEN”]
+ANSWER = 1
 
-def get_video_id(url):
-    m = re.search(r'(?:v=|youtu\.be/|shorts/|live/)([A-Za-z0-9_-]{11})', url)
-    return m.group(1) if m else None
+YN = [(“Yes”, 1), (“No”, 0)]
 
-# METHOD 1: Free hosted API - no key, works from Render
-def download_via_freeapi(url, is_mp3):
-    r = requests.get("https://freeapi.pro/api/alldl", params={"url": url}, timeout=60)
-    data = r.json()
-    # Try all possible fields
-    d = data.get("data") or data
-    if is_mp3:
-        for k in ["audioUrl", "audio", "music", "mp3"]:
-            if d.get(k): return d[k]
-    else:
-        for k in ["videoUrl", "video", "url", "downloadUrl"]:
-            if d.get(k): return d[k]
-    # Sometimes it's a list
-    if isinstance(d, list) and d:
-        return d[0].get("videoUrl") or d[0].get("url")
-    raise Exception(f"FreeAPI: {str(data)[:200]}")
+def num(k, q, lo, hi):
+return dict(k=k, q=q, t=“num”, lo=lo, hi=hi)
 
-# METHOD 2: yt-dlp with PO Token + client rotation - bypasses Render IP block
-def download_via_ytdlp(url, is_mp3):
-    clients = [
-        "android_vr",  # No PO token needed, JS-less - best for servers
-        "web_embedded,android_vr",
-        "ios",
-        "tv",
-        "web_embedded",
-    ]
-    last_err = ""
-    for client in clients:
-        try:
-            ydl_opts = {
-                'outtmpl': 'downloads/%(title)s.%(ext)s',
-                'format': 'bestaudio/best' if is_mp3 else '18/best[ext=mp4]/best',
-                'noplaylist': True,
-                'quiet': True,
-                'no_warnings': True,
-                'extractor_args': {
-                    'youtube': {
-                        'player_client': [client],
-                        # Use bgutil PO token provider if installed
-                        'getpot': True,
-                    }
-                },
-                'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3'}] if is_mp3 else [],
-            }
-            if os.path.exists("cookies.txt"):
-                # Only use if it's real Netscape format
-                with open("cookies.txt", errors="ignore") as f:
-                    if "# Netscape" in f.read(500):
-                        ydl_opts['cookiefile'] = "cookies.txt"
-            os.makedirs("downloads", exist_ok=True)
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = ydl.prepare_filename(info)
-                if is_mp3: filename = filename.rsplit(".", 1)[0] + ".mp3"
-            return filename
-        except Exception as e:
-            last_err = f"{client}: {str(e)[:150]}"
-            continue
-    raise Exception(last_err)
+def choice(k, q, opts):
+return dict(k=k, q=q, t=“choice”, opts=opts)
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Send me a YouTube link 🎥\n/mp3 + link for audio")
+# –––––––– ADULT QUESTIONS ––––––––
 
-async def download(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    is_mp3 = text.startswith("/mp3")
-    url = text.replace("/mp3", "").strip()
-    if "youtube.com" not in url and "youtu.be" not in url:
-        await update.message.reply_text("Send a valid YouTube link")
-        return
-    await update.message.reply_text("Downloading... wait ⏳")
-    os.makedirs("downloads", exist_ok=True)
-    errors = []
+ADULT = [
+num(“age”, “Age (years)?”, 18, 110),
+choice(“female”, “Sex?”, [(“Male”, 0), (“Female”, 1)]),
+num(“weight”, “Weight (kg)?”, 30, 250),
+num(“cr”, “Serum creatinine (mg/dL)?”, 0.2, 15),
+choice(“dialysis”, “On dialysis (any form, regardless of creatinine)?”, YN),
+num(“ef”, “LVEF (%)?”, 5, 80),
+choice(“arteriopathy”, “Extracardiac arteriopathy? (claudication, carotid occlusion/>50% stenosis, “
+“amputation, or prior/planned vascular intervention of abdominal aorta, limb or carotids)”, YN),
+choice(“mobility”, “Poor mobility? (severe impairment of walking/ADL due to musculoskeletal or neurological dysfunction)”, YN),
+choice(“redo”, “Previous cardiac surgery (pericardium opened)?”, YN),
+choice(“lung”, “Chronic lung disease (long-term bronchodilators or steroids)?”, YN),
+choice(“endo”, “Active endocarditis (still on antibiotics at time of surgery)?”, YN),
+choice(“critical”, “Critical preoperative state? (VT/VF/aborted sudden death, preop CPR, “
+“ventilation, inotropes/IABP/ECMO, acute renal failure/anuria)”, YN),
+choice(“iddm”, “Diabetes on insulin?”, YN),
+choice(“nyha”, “NYHA class?”, [(“I”, 1), (“II”, 2), (“III”, 3), (“IV”, 4)]),
+choice(“ccs4”, “CCS class 4 angina (angina at rest)?”, YN),
+choice(“mi”, “Recent MI (within 90 days)?”, YN),
+choice(“pasp”, “Pulmonary artery systolic pressure?”, [(”<31 mmHg”, 0), (“31-55 mmHg”, 1), (”>=55 mmHg”, 2)]),
+choice(“urgency”, “Urgency?”, [(“Elective”, 0), (“Urgent”, 1), (“Emergency”, 2), (“Salvage”, 3)]),
+choice(“weightint”, “Weight of the intervention?”, [
+(“Isolated CABG”, 0), (“Single non-CABG”, 1),
+(“2 major procedures”, 2), (“3 or more”, 3)]),
+choice(“aorta”, “Surgery on the thoracic aorta?”, YN),
+# Frailty (Essential Frailty Toolset)
+choice(“chair”, “Frailty: can the patient rise from a chair 5 times without using arms?”, [(“Yes”, 0), (“No / unable”, 2)]),
+choice(“cog”, “Cognitive impairment (MMSE < 24)?”, YN),
+num(“hb”, “Hemoglobin (g/dL)?”, 4, 20),
+num(“alb”, “Serum albumin (g/dL)?”, 1, 6),
+]
 
-    # Try FreeAPI first - it downloads on THEIR server, not Render
-    try:
-        file_url = download_via_freeapi(url, is_mp3)
-        filename = "downloads/file.mp3" if is_mp3 else "downloads/file.mp4"
-        with requests.get(file_url, stream=True, timeout=120, headers={"User-Agent": "Mozilla/5.0"}) as dl:
-            dl.raise_for_status()
-            with open(filename, 'wb') as f:
-                for chunk in dl.iter_content(chunk_size=8192):
-                    f.write(chunk)
-    except Exception as e:
-        errors.append(f"FreeAPI: {e}")
-        try:
-            filename = download_via_ytdlp(url, is_mp3)
-        except Exception as e2:
-            errors.append(f"yt-dlp: {e2}")
-            await update.message.reply_text("All failed ❌\n\n" + "\n".join(errors))
-            return
+# –––––––– CONGENITAL ––––––––
 
-    try:
-        if is_mp3: await update.message.reply_audio(audio=open(filename, 'rb'))
-        else: await update.message.reply_video(video=open(filename, 'rb'))
-        os.remove(filename)
-    except Exception as e:
-        await update.message.reply_text(f"Error sending: {e} - file >50MB?")
+CONG = [
+choice(“rachs”, “RACHS-1 category of the planned operation?\n”
+“1: e.g. ASD secundum closure, PDA ligation (age >30d)\n”
+“2: e.g. VSD repair, TOF repair\n”
+“3-4: intermediate/complex (e.g. AVSD, Fontan, arterial switch)\n”
+“6: e.g. Norwood\n(Check the full RACHS-1 list for your exact procedure.)”,
+[(“1”, 1), (“2”, 2), (“3”, 3), (“4”, 4), (“5”, 5), (“6”, 6)]),
+]
 
-if __name__ == "__main__":
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    threading.Thread(target=run_web, daemon=True).start()
-    app = ApplicationBuilder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download))
-    app.add_handler(CommandHandler("mp3", download))
-    app.run_polling()
+RACHS_MORT = {1: “~0.4%”, 2: “~3.8%”, 3: “~8.5%”, 4: “~19.4%”,
+5: “insufficient data in original cohort”, 6: “~47%”}
+
+# –––––––– SCORES ––––––––
+
+def euroscore2(a):
+age = a[“age”]
+crcl = (140 - age) * a[“weight”] / (72 * a[“cr”])
+if a[“female”]:
+crcl *= 0.85
+y = -5.324537
+y += 0.0285181 * (1 if age <= 60 else age - 60)
+y += 0.2196434 * a[“female”]
+if a[“dialysis”]:
+y += 0.6421508
+elif crcl < 50:
+y += 0.8592256
+elif crcl <= 85:
+y += 0.303553
+y += 0.5360268 * a[“arteriopathy”]
+y += 0.2407181 * a[“mobility”]
+y += 1.118599 * a[“redo”]
+y += 0.1886564 * a[“lung”]
+y += 0.6194522 * a[“endo”]
+y += 1.086517 * a[“critical”]
+y += 0.3542749 * a[“iddm”]
+y += {1: 0, 2: 0.1070545, 3: 0.2958358, 4: 0.5597929}[a[“nyha”]]
+y += 0.2226147 * a[“ccs4”]
+ef = a[“ef”]
+if ef <= 20:
+y += 0.9346919
+elif ef <= 30:
+y += 0.8084096
+elif ef <= 50:
+y += 0.3150652
+y += 0.1528943 * a[“mi”]
+y += {0: 0, 1: 0.1788899, 2: 0.3491475}[a[“pasp”]]
+y += {0: 0, 1: 0.3174673, 2: 0.7039121, 3: 1.362947}[a[“urgency”]]
+y += {0: 0, 1: 0.0062118, 2: 0.5521478, 3: 0.9724533}[a[“weightint”]]
+y += 0.6527205 * a[“aorta”]
+return 100 * math.exp(y) / (1 + math.exp(y)), crcl
+
+def acef(a):
+ef = max(a[“ef”], 20)
+return a[“age”] / ef + (1 if a[“cr”] > 2.0 else 0)
+
+def efrail(a):
+pts = a[“chair”] + a[“cog”] + (1 if a[“hb”] < 13 else 0) + (1 if a[“alb”] < 3.5 else 0)
+return pts
+
+def adult_report(a):
+e2, crcl = euroscore2(a)
+ac = acef(a)
+ft = efrail(a)
+tier = “low” if e2 < 2 else “intermediate” if e2 < 5 else “high”
+return (
+“RESULTS (adult)\n\n”
+f”EuroSCORE II: {e2:.2f}% predicted mortality ({tier})\n”
+f”  Calculated CrCl (Cockcroft-Gault): {crcl:.0f} mL/min\n\n”
+f”ACEF: {ac:.2f} (age/EF + 1 if Cr > 2 mg/dL). Higher = higher risk.\n\n”
+f”Essential Frailty Toolset: {ft}/5 -> {‘FRAIL (>=3)’ if ft >= 3 else ‘not frail by EFT (<3)’}\n\n”
+“STS PROM: cannot be reproduced offline (proprietary, procedure-specific models). “
+“Enter the same variables in the official STS calculator: https://acsdb.sts.org/\n\n”
+“Scores do not replace Heart Team judgment (redo, hostile chest, porcelain aorta, “
+“cirrhosis, prior radiation are under-captured). Verify EuroSCORE II against euroscore.org.”
+)
+
+def cong_report(a):
+c = a[“rachs”]
+return (f”RESULTS (congenital)\n\nRACHS-1 category {c}: approximate in-hospital mortality “
+f”{RACHS_MORT[c]} (original 2002 cohort).\n\n”
+“For current estimates use STAT (STS-EACTS) mortality categories and your own unit’s data.”)
+
+# –––––––– CONVERSATION ENGINE ––––––––
+
+async def begin(update: Update, context: ContextTypes.DEFAULT_TYPE, flow, name):
+context.user_data.clear()
+context.user_data.update(flow=name, i=0, a={})
+return await ask(update, context)
+
+async def adult(update, context):
+return await begin(update, context, ADULT, “adult”)
+
+async def congenital(update, context):
+return await begin(update, context, CONG, “cong”)
+
+def flow_of(context):
+return ADULT if context.user_data[“flow”] == “adult” else CONG
+
+async def ask(update, context):
+flow = flow_of(context)
+i = context.user_data[“i”]
+msg = update.effective_message
+if i >= len(flow):
+a = context.user_data[“a”]
+text = adult_report(a) if context.user_data[“flow”] == “adult” else cong_report(a)
+await msg.reply_text(text)
+return ConversationHandler.END
+q = flow[i]
+header = f”({i + 1}/{len(flow)}) “
+if q[“t”] == “choice”:
+kb = [[InlineKeyboardButton(lbl, callback_data=str(n))] for n, (lbl, _) in enumerate(q[“opts”])]
+await msg.reply_text(header + q[“q”], reply_markup=InlineKeyboardMarkup(kb))
+else:
+await msg.reply_text(header + q[“q”])
+return ANSWER
+
+async def on_button(update, context):
+query = update.callback_query
+await query.answer()
+flow = flow_of(context)
+q = flow[context.user_data[“i”]]
+if q[“t”] != “choice”:
+return ANSWER
+label, value = q[“opts”][int(query.data)]
+context.user_data[“a”][q[“k”]] = value
+context.user_data[“i”] += 1
+await query.edit_message_text(f”{q[‘q’].splitlines()[0]}\n-> {label}”)
+return await ask(update, context)
+
+async def on_text(update, context):
+flow = flow_of(context)
+q = flow[context.user_data[“i”]]
+if q[“t”] != “num”:
+await update.message.reply_text(“Please use the buttons.”)
+return ANSWER
+try:
+v = float(update.message.text.replace(”,”, “.”))
+if not q[“lo”] <= v <= q[“hi”]:
+raise ValueError
+except ValueError:
+await update.message.reply_text(f”Enter a number between {q[‘lo’]} and {q[‘hi’]}.”)
+return ANSWER
+context.user_data[“a”][q[“k”]] = v
+context.user_data[“i”] += 1
+return await ask(update, context)
+
+async def start(update, context):
+await update.message.reply_text(
+“Cardiac surgery risk bot.\n\n/adult - EuroSCORE II, ACEF, frailty (EFT), STS pointer\n”
+“/congenital - RACHS-1\n/cancel - stop\n\n”
+“Decision support only; not a substitute for clinical judgment.”
+)
+
+async def cancel(update, context):
+context.user_data.clear()
+await update.message.reply_text(“Cancelled. /adult or /congenital to start again.”)
+return ConversationHandler.END
+
+def main():
+app = Application.builder().token(TOKEN).build()
+conv = ConversationHandler(
+entry_points=[CommandHandler(“adult”, adult), CommandHandler(“congenital”, congenital)],
+states={ANSWER: [CallbackQueryHandler(on_button),
+MessageHandler(filters.TEXT & ~filters.COMMAND, on_text)]},
+fallbacks=[CommandHandler(“cancel”, cancel)],
+allow_reentry=True,
+)
+app.add_handler(CommandHandler(“start”, start))
+app.add_handler(conv)
+app.run_polling()
+
+if **name** == “**main**”:
+main()
