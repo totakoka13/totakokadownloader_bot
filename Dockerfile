@@ -3,4 +3,4 @@ WORKDIR /app
 COPY requirementssts.txt .
 RUN pip install --no-cache-dir -r requirementssts.txt
 COPY . .
-CMD ["python", "sts_test.py"]
+CMD ["python", "app.py"]
